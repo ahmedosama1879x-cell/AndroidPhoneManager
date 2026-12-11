@@ -13,6 +13,7 @@ import android.content.pm.PackageManager
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.os.UserManager
 import android.util.Log
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
@@ -60,6 +61,7 @@ class AppBlockingService : Service() {
 
     private var blockedPackages = setOf<String>()
     private var isMonitoring = false
+    private var hasReconciledInitialSuspensions = false
 
     // Retry tracking for failed suspensions
     private var packagesNeedingRetry = setOf<String>()
@@ -133,6 +135,7 @@ class AppBlockingService : Service() {
         super.onCreate()
         createNotificationChannel()
         startForeground(NOTIFICATION_ID, createNotification())
+        syncDeviceOwnerPolicy()
         // Initialize installed packages flow
         installedPackagesFlow.value = getInstalledPackages()
         observeBlockedPackages()
@@ -154,9 +157,12 @@ class AppBlockingService : Service() {
         // This catches cases where the service starts before device owner is set
         serviceScope.launch {
             delay(DEVICE_OWNER_RETRY_DELAY_MS)
+            syncDeviceOwnerPolicy()
             if (blockedPackages.isNotEmpty()) {
                 Log.d(TAG, "Startup retry: attempting to suspend ${blockedPackages.size} blocked packages")
                 retryFailedSuspensions()
+            } else {
+                reconcileInitialSuspensions()
             }
         }
     }
@@ -193,40 +199,22 @@ class AppBlockingService : Service() {
     }
 
     /**
-     * Observe all sources of blocked packages and combine them.
-     * Uses the same pattern as the original working code.
-     *
-     * Note: installedPackagesFlow is included to trigger recalculation when
-     * new packages are installed (via PackageChangeReceiver -> ACTION_UPDATE_BLOCKS).
+     * Observe active app-block rules and blacklist entries.
+     * installedPackagesFlow triggers recalculation when new packages are installed.
      */
     private fun observeBlockedPackages() {
         serviceScope.launch {
-            // Combine content restriction settings into a single flow first
-            val contentRestrictionsFlow = combine(
-                settingsDataStore.youtubeRestrictStateFlow,
-                settingsDataStore.incognitoDisabledStateFlow
-            ) { youtubeRestrict, incognitoDisabled ->
-                Pair(youtubeRestrict, incognitoDisabled)
-            }
-
-            // Combine all sources of blocking info including content restriction settings
             combine(
                 blockRepository.getBlockedPackageNames(),
                 appInstallationRepository.getBlacklistedApps(),
-                appInstallationRepository.getAllowedPackageNamesFlow(),
-                installedPackagesFlow,
-                contentRestrictionsFlow
-            ) { blockRulePackages, blacklistedApps, allowedPackages, allInstalledPackages, contentRestrictions ->
-                val (youtubeRestrictState, incognitoDisabledState) = contentRestrictions
-
-                // Calculate all packages that should be blocked
-
-                // Source 1: Packages from user-defined blocks (original Phase 3-5 functionality)
+                installedPackagesFlow
+            ) { blockRulePackages, blacklistedApps, allInstalledPackages ->
+                // Only active app-block rules and the blacklist suspend apps.
                 val fromBlockRules = blockRulePackages.filter { pkg ->
                     pkg != packageName
                 }.toSet()
 
-                // Source 2: Packages on the blacklist - blocked regardless of system status
+                // Packages on the blacklist are blocked regardless of system status.
                 val blacklistedPackageNames = blacklistedApps.map { it.packageName }.toSet()
                 Log.d(TAG, "Blacklist DB contains: $blacklistedPackageNames")
                 val fromBlacklist = blacklistedPackageNames.filter { pkg ->
@@ -234,50 +222,20 @@ class AppBlockingService : Service() {
                 }.toSet()
                 Log.d(TAG, "Blacklisted apps that are installed: $fromBlacklist")
 
-                // Source 3: Packages not on allowlist (only non-system packages)
-                val notOnAllowlist = allInstalledPackages.filter { pkg ->
-                    !isSystemPackage(pkg) &&
-                    !allowedPackages.contains(pkg) &&
-                    pkg != packageName
-                }.toSet()
-
-                // Source 4: YouTube app blocked when content restrictions are enabled
-                // Since YouTube app doesn't support managed configuration, we block the app entirely
-                // when YouTube restrictions or incognito restrictions are enabled
-                val youtubePackage = "com.google.android.youtube"
-                val shouldBlockYouTube = youtubeRestrictState.value != YouTubeRestrictLevel.OFF || incognitoDisabledState.value
-                val fromContentRestrictions = if (shouldBlockYouTube && allInstalledPackages.contains(youtubePackage)) {
-                    Log.d(
-                        TAG,
-                        "Blocking YouTube app due to content restrictions " +
-                            "(Restrict=${youtubeRestrictState.value}, IncognitoDisabled=${incognitoDisabledState.value})"
-                    )
-                    setOf(youtubePackage)
-                } else {
-                    emptySet()
-                }
-
                 Log.d(
                     TAG,
-                    "Block rules: ${fromBlockRules.size}, Blacklist: ${fromBlacklist.size}, " +
-                        "Not on allowlist: ${notOnAllowlist.size}, Content restrictions: ${fromContentRestrictions.size}"
+                    "Block rules: ${fromBlockRules.size}, Blacklist: ${fromBlacklist.size}"
                 )
 
-                // Combine all sources
-                fromBlockRules + fromBlacklist + notOnAllowlist + fromContentRestrictions
+                fromBlockRules + fromBlacklist
             }.collectLatest { newBlockedPackages ->
                 val previouslyBlocked = blockedPackages
                 blockedPackages = newBlockedPackages
+                packagesNeedingRetry = packagesNeedingRetry.intersect(newBlockedPackages)
 
                 Log.d(TAG, "observeBlockedPackages: Flow emitted, total blocked packages: ${newBlockedPackages.size}")
 
-                // Debug: Check specifically for YouTube
-                val youtubePackage = "com.google.android.youtube"
-                if (youtubePackage in newBlockedPackages) {
-                    Log.d(TAG, "YouTube IS in blocked packages")
-                } else {
-                    Log.w(TAG, "YouTube is NOT in blocked packages")
-                }
+                reconcileInitialSuspensions()
 
                 // Unsuspend apps that are no longer blocked
                 val toUnsuspend = previouslyBlocked - newBlockedPackages
@@ -294,6 +252,41 @@ class AppBlockingService : Service() {
                     setPackagesSuspended(newBlockedPackages.toTypedArray(), true)
                 }
             }
+        }
+    }
+
+    private fun reconcileInitialSuspensions() {
+        if (hasReconciledInitialSuspensions || !isDeviceOwner()) return
+
+        val packagesToUnsuspend = installedPackagesFlow.value.filter { pkg ->
+            pkg != packageName && !isSystemPackage(pkg) && pkg !in blockedPackages
+        }
+        if (packagesToUnsuspend.isNotEmpty()) {
+            Log.d(TAG, "Clearing stale allowlist-gap suspensions for ${packagesToUnsuspend.size} apps")
+            setPackagesSuspended(packagesToUnsuspend.toTypedArray(), false)
+        }
+        hasReconciledInitialSuspensions = true
+    }
+
+    private fun syncDeviceOwnerPolicy() {
+        if (!isDeviceOwner()) return
+
+        try {
+            devicePolicyManager.setCameraDisabled(adminComponent, false)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to clear the camera-disabled policy", e)
+        }
+
+        try {
+            devicePolicyManager.clearUserRestriction(adminComponent, UserManager.DISALLOW_CAMERA)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to clear the camera user restriction", e)
+        }
+
+        try {
+            devicePolicyManager.clearUserRestriction(adminComponent, UserManager.DISALLOW_CONFIG_DEFAULT_APPS)
+        } catch (e: Exception) {
+            Log.e(TAG, "Failed to clear the default-apps user restriction", e)
         }
     }
 
@@ -455,6 +448,8 @@ class AppBlockingService : Service() {
      * This handles cases where device owner wasn't set initially or suspension temporarily failed.
      */
     private fun retryFailedSuspensions() {
+        reconcileInitialSuspensions()
+
         // Also check blockedPackages in case some weren't suspended
         val packagesToRetry = (packagesNeedingRetry + blockedPackages).filter { pkg ->
             pkg != packageName && !isSystemCriticalPackage(pkg)
